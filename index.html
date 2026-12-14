@@ -263,6 +263,9 @@ dd a { color: var(--focus); text-decoration: none; direction: ltr; unicode-bidi:
 .entry.paid { border-inline-start-color: var(--paid); }
 .entry.unpaid { border-inline-start-color: var(--unpaid); }
 .entry-name { font-size: 17px; font-weight: 700; }
+.entry-head { display: flex; align-items: flex-start; gap: 8px; }
+.entry-head .chip { margin-inline-start: auto; flex: none; font-size: 13px; padding: 4px 12px; }
+.add-owner { margin-top: 14px; width: 100%; justify-content: center; font-weight: 600; border-style: dashed; }
 .entry dl { margin-top: 10px; gap: 8px; }
 .entry dl div:last-child { border-bottom: 0; }
 .check { margin-top: 6px; font-size: 12.5px; color: #a86b00; }
@@ -377,30 +380,58 @@ dd a { color: var(--focus); text-decoration: none; direction: ltr; unicode-bidi:
 </div>
 <script>
 (function () {
-  const KEY = 'm88-code';
+  // The member code opens the map. The admin password (data/admin.json) opens it in edit mode (edit.js).
+  const KEY = 'm88-code', AKEY = 'm88-admin', TKEY = 'm88-gh-token', REPO = 'NourNafea/mogawra-88';
   const norm = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const b64 = s => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
-  let blob = null;
+  const ls = { get: k => { try { return localStorage.getItem(k); } catch (_) { return null; } },
+               set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (_) {} } };
+  const loadErr = () => Object.assign(new Error('load'), { load: true });
+  let blob = null, adminBlob = null;
   async function getBlob() {
     if (blob) return blob;
     const r = await fetch('data/members.json?_=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw Object.assign(new Error('load'), { load: true });
+    if (!r.ok) throw loadErr();
     return (blob = await r.json());
   }
-  async function unlock(code) {
-    const enc = await getBlob();
+  // Read admin.json from the GitHub API first: Pages can lag a minute or two behind the last save.
+  async function getAdminBlob() {
+    if (adminBlob) return adminBlob;
+    try {
+      const tok = ls.get(TKEY);
+      const r = await fetch('https://api.github.com/repos/' + REPO + '/contents/data/admin.json?ref=main&_=' + Date.now(),
+        { cache: 'no-store', headers: Object.assign({ Accept: 'application/vnd.github.raw+json' }, tok ? { Authorization: 'Bearer ' + tok } : {}) });
+      if (r.ok) return (adminBlob = await r.json());
+    } catch (_) {}
+    const r = await fetch('data/admin.json?_=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw loadErr();
+    return (adminBlob = await r.json());
+  }
+  async function decrypt(enc, code) {
     const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(norm(code)), 'PBKDF2', false, ['deriveKey']);
     const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64(enc.salt), iterations: enc.iter, hash: 'SHA-256' },
       base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
     const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(enc.iv) }, key, b64(enc.ct));
     return JSON.parse(new TextDecoder().decode(pt));
   }
-  function start(data) {
-    window.OWNERS = data.owners; window.UNASSIGNED = data.unassigned;
+  const asMember = async code => ({ admin: false, data: await decrypt(await getBlob(), code) });
+  const asAdmin = async code => ({ admin: true, data: await decrypt(await getAdminBlob(), code) });
+  async function unlock(code) {
+    try { return await asMember(code); } catch (e) { if (e && e.load) throw e; }
+    return asAdmin(code);
+  }
+  const runApp = () => {
     document.getElementById('lock').remove();
     const s = document.createElement('script');
     s.textContent = document.getElementById('app').textContent;
     document.body.appendChild(s);
+  };
+  async function start(res, code) {
+    if (!res.admin) { window.OWNERS = res.data.owners; window.UNASSIGNED = res.data.unassigned; runApp(); return; }
+    await new Promise((ok, bad) => { const s = document.createElement('script'); s.src = 'edit.js?v=e7aa3ff37a'; s.onload = ok; s.onerror = () => bad(loadErr()); document.head.appendChild(s); });
+    window.EDIT.init(res.data, norm(code));
+    runApp();
+    window.EDIT.mount();
   }
   const form = document.querySelector('#lock form'), input = document.getElementById('code'),
         err = document.getElementById('err'), btn = form.querySelector('button');
@@ -408,18 +439,28 @@ dd a { color: var(--focus); text-decoration: none; direction: ltr; unicode-bidi:
     e.preventDefault();
     btn.disabled = true; btn.textContent = 'جارٍ التحقق…'; err.textContent = '';
     try {
-      const data = await unlock(input.value);
-      try { if (document.getElementById('remember').checked) localStorage.setItem(KEY, norm(input.value)); else localStorage.removeItem(KEY); } catch (_) {}
-      start(data);
+      const res = await unlock(input.value);
+      if (document.getElementById('remember').checked) ls.set(res.admin ? AKEY : KEY, norm(input.value));
+      else ls.set(res.admin ? AKEY : KEY, null);
+      await start(res, input.value);
     } catch (e2) {
       err.textContent = e2 && e2.load ? 'تعذّر تحميل البيانات، تأكد من الاتصال' : 'رمز الدخول غير صحيح';
       btn.disabled = false; btn.textContent = 'دخول'; input.select();
     }
   });
-  let saved = null;
-  try { saved = localStorage.getItem(KEY); } catch (_) {}
-  if (saved) unlock(saved).then(start).catch(e2 => { if (!(e2 && e2.load)) { try { localStorage.removeItem(KEY); } catch (_) {} } input.focus(); });
-  else input.focus();
+  // Saved admin password first (shared with admin.html on this device), then the saved member code.
+  (async () => {
+    const savedAdmin = ls.get(AKEY), saved = ls.get(KEY);
+    if (savedAdmin) {
+      try { return await start(await asAdmin(savedAdmin), savedAdmin); }
+      catch (e2) { if (!(e2 && e2.load)) ls.set(AKEY, null); }
+    }
+    if (saved) {
+      try { return await start(await asMember(saved), saved); }
+      catch (e2) { if (!(e2 && e2.load)) ls.set(KEY, null); }
+    }
+    input.focus();
+  })();
 })();
 </script>
 <script type="text/x-app" id="app">
@@ -562,7 +603,7 @@ function showSummary() {
   const unassigned = UNASSIGNED.length ? `
       <h2 style="margin-top:22px">مدفوعات بدون رقم قطعة</h2>
       <p style="font-size:13px">مسجّلة في الدفتر لكن بلا رقم قطعة، فلا تظهر على الخريطة.</p>
-      <dl style="margin-top:8px">${UNASSIGNED.map(o => `<div><dd>${esc(o.name || '—')}</dd><dt>${o.amount ? money(amountOf(o)) : ''}${o.phone ? ' · ' + fmtVal('phone', o.phone) : ''}</dt></div>`).join('')}</dl>` : '';
+      <dl style="margin-top:8px">${UNASSIGNED.map(o => `<div><dd>${esc(o.name || '—')}${window.EDIT && o.id ? ` <button class="chip" style="font-size:12px;padding:2px 10px" data-edit="${esc(o.id)}">✎ تعديل</button>` : ''}</dd><dt>${o.amount ? money(amountOf(o)) : ''}${o.phone ? ' · ' + fmtVal('phone', o.phone) : ''}</dt></div>`).join('')}</dl>` : '';
   panel.innerHTML = `
     <div class="panel-empty">
       <h2>ملخص السداد</h2>
@@ -603,7 +644,9 @@ function entryHTML(o) {
   }
   const check = Array.isArray(o.check) && o.check.length
     ? `<div class="check">⚠︎ يحتاج مراجعة من الدفتر: ${o.check.map(c => esc(CHECK_LABELS[c] || c)).join('، ')}</div>` : '';
-  return `<section class="entry ${cls}"><div class="entry-name">${esc(o.name || 'بدون اسم')}</div>${check}<dl>${rows}</dl></section>`;
+  // Edit mode (edit.js, admin password only) adds an edit button to each entry.
+  const edit = window.EDIT && o.id ? `<button class="chip" data-edit="${esc(o.id)}">✎ تعديل</button>` : '';
+  return `<section class="entry ${cls}"><div class="entry-head"><div class="entry-name">${esc(o.name || 'بدون اسم')}</div>${edit}</div>${check}<dl>${rows}</dl></section>`;
 }
 function showDetail(n) {
   const es = entriesOf(n);
@@ -618,6 +661,7 @@ function showDetail(n) {
       <span class="badge ${s}"><span class="dot ${s}"></span>${STATUS_TEXT[s]}</span>
       ${s === 'units' ? `<p class="multi">سدّدت ${es.length === 1 ? 'شقة واحدة' : es.length === 2 ? 'شقتان' : toAr(es.length) + ' شقق'} بشكل منفصل، وليس القطعة كاملة.</p>` : es.length > 1 ? `<p class="multi">${toAr(es.length)} مدفوعات مسجّلة لهذه القطعة</p>` : ''}
       ${rows || `<div class="nodata">لا توجد بيانات لهذه الفيلا بعد.</div>`}
+      ${window.EDIT ? `<button class="chip add-owner" data-add="${n}">+ إضافة مالك لهذه الفيلا</button>` : ''}
       <div class="neighbours">
         ${byNum.has(n - 1) ? `<button class="chip" data-go="${n - 1}">→ فيلا ${toAr(n - 1)}</button>` : ''}
         ${byNum.has(n + 1) ? `<button class="chip" data-go="${n + 1}">فيلا ${toAr(n + 1)} ←</button>` : ''}
